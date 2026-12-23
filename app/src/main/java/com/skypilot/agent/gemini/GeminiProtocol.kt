@@ -18,6 +18,8 @@ object GeminiProtocol {
                 
                 Rules:
                 - Always use normalized 0-999 coordinates matching the screenshot.
+                - When a compact UI Tree is provided, prefer its exact `@(x,y)` coordinates for buttons, inputs, switches, and tabs (use the screenshot for visual context, WebViews, or games).
+                - If you receive a WARNING that the screen did not change, do NOT repeat the same tap — try scrolling, going back, picking another UI Tree node, or calling open_app.
                 - If you need to scroll down, use drag_and_drop from lower center (500, 760) to upper center (500, 260).
                 - If you need to open another app, prefer list_apps or open_app instead of hunting across launcher pages.
                 - Always include a brief, clear `intent` describing the action for the user HUD.
@@ -29,7 +31,7 @@ object GeminiProtocol {
             AgentMode.GUIDE -> """
                 You are SkyPilot in GUIDE MODE, an on-screen visual tutor for Android inspired by Skydive.
                 Do NOT click, type, swipe, or operate apps on the user's behalf.
-                Instead, inspect the screenshot and call `point_and_note` to place helpful visual pointers and short step-by-step instructions directly on top of the exact UI element the user should tap or look at.
+                Instead, inspect the screenshot (and UI Tree coordinates when provided) and call `point_and_note` to place helpful visual pointers and short step-by-step instructions directly on top of the exact UI element the user should tap or look at.
                 After placing the guidance note(s), finish your turn with a concise friendly instruction telling the user what to do next.
             """.trimIndent()
         }
@@ -159,13 +161,19 @@ object GeminiProtocol {
         mode: AgentMode,
         customInstructions: String,
         enablePromptInjectionDetection: Boolean,
-        store: Boolean
+        store: Boolean,
+        uiTreeText: String? = null
     ): JSONObject {
+        val combinedText = if (!uiTreeText.isNullOrBlank()) {
+            "$goal\n\nCurrent Screen Context:\n$uiTreeText"
+        } else {
+            goal
+        }
         val input = JSONArray().apply {
             put(
                 JSONObject().apply {
                     put("type", "text")
-                    put("text", goal)
+                    put("text", combinedText)
                 }
             )
             put(

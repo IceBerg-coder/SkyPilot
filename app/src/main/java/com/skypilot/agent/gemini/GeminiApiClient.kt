@@ -39,7 +39,8 @@ class GeminiApiClient(
         mode: AgentMode,
         customInstructions: String,
         enablePromptInjectionDetection: Boolean,
-        store: Boolean
+        store: Boolean,
+        uiTreeText: String? = null
     ): GeminiInteractionResponse = withContext(Dispatchers.IO) {
         val payload = GeminiProtocol.buildInitialRequestBody(
             modelId = modelId,
@@ -48,7 +49,8 @@ class GeminiApiClient(
             mode = mode,
             customInstructions = customInstructions,
             enablePromptInjectionDetection = enablePromptInjectionDetection,
-            store = store
+            store = store,
+            uiTreeText = uiTreeText
         )
         postInteraction(apiKey, modelId, "start(${mode.label})", payload.toString())
     }

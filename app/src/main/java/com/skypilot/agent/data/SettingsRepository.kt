@@ -94,6 +94,11 @@ class SettingsRepository private constructor(context: Context) {
         _settings.value = _settings.value.copy(liveScreenIntervalSec = clamped)
     }
 
+    fun updateIncludeUiTree(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_INCLUDE_UI_TREE, enabled).apply()
+        _settings.value = _settings.value.copy(includeUiTree = enabled)
+    }
+
     private fun readSettings(): AgentSettings {
         val modeName = prefs.getString(KEY_DEFAULT_MODE, AgentMode.ACT.name)
         val mode = runCatching { AgentMode.valueOf(modeName ?: AgentMode.ACT.name) }
@@ -112,7 +117,8 @@ class SettingsRepository private constructor(context: Context) {
             liveVoiceName = prefs.getString(KEY_LIVE_VOICE, "Kore") ?: "Kore",
             liveShareScreen = prefs.getBoolean(KEY_LIVE_SHARE_SCREEN, true),
             liveProactiveVideo = prefs.getBoolean(KEY_LIVE_PROACTIVE_VIDEO, false),
-            liveScreenIntervalSec = prefs.getInt(KEY_LIVE_SCREEN_INTERVAL, 2).coerceIn(1, 5)
+            liveScreenIntervalSec = prefs.getInt(KEY_LIVE_SCREEN_INTERVAL, 2).coerceIn(1, 5),
+            includeUiTree = prefs.getBoolean(KEY_INCLUDE_UI_TREE, true)
         )
     }
 
@@ -131,6 +137,7 @@ class SettingsRepository private constructor(context: Context) {
         private const val KEY_LIVE_SHARE_SCREEN = "live_share_screen"
         private const val KEY_LIVE_PROACTIVE_VIDEO = "live_proactive_video"
         private const val KEY_LIVE_SCREEN_INTERVAL = "live_screen_interval_sec"
+        private const val KEY_INCLUDE_UI_TREE = "include_ui_tree"
 
         @Volatile
         private var instance: SettingsRepository? = null

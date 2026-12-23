@@ -62,7 +62,8 @@ data class AgentSettings(
     val liveVoiceName: String = "Kore",
     val liveShareScreen: Boolean = true,
     val liveProactiveVideo: Boolean = false,
-    val liveScreenIntervalSec: Int = 2
+    val liveScreenIntervalSec: Int = 2,
+    val includeUiTree: Boolean = true
 ) {
     val hasApiKey: Boolean get() = apiKey.isNotBlank()
 }

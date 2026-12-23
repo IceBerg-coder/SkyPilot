@@ -22,9 +22,12 @@ import com.skypilot.agent.live.GeminiLiveClient
 import com.skypilot.agent.live.LiveAudioEngine
 import com.skypilot.agent.live.LiveFunctionCall
 import com.skypilot.agent.live.LiveServerEvent
+import com.skypilot.agent.util.ActionFingerprint
 import com.skypilot.agent.util.CoordinateScaler
 import com.skypilot.agent.util.LogSanitizer
 import com.skypilot.agent.util.SafetyGuard
+import com.skypilot.agent.util.ScreenVerifier
+import com.skypilot.agent.util.UiTreeFormatter
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -586,15 +589,23 @@ object AgentController {
         appendLog(step = 0, kind = LogKind.USER, title = "${mode.label}: $goal")
 
         activeJob = scope.launch {
+            val verifier = ScreenVerifier()
             try {
-                // Capture clean initial screenshot with overlay temporarily hidden
+                // Capture clean initial screenshot + compact UI tree (mobile-use hybrid approach)
+                var prevTree = if (settings.includeUiTree) service.extractUiTree() else null
                 val initialShot = captureCleanScreenshot(
                     service,
                     settings.maxImageDimension,
-                    settings.jpegQuality
+                    settings.jpegQuality,
+                    asPng = true
                 ).getOrElse { err ->
                     setError(err.message ?: "Screenshot failed")
                     return@launch
+                }
+                var prevShotHash = initialShot.hashCode()
+                val initialTreeText = prevTree?.let {
+                    appendLog(0, LogKind.SYSTEM, "UI Tree", "Extracted ${it.nodes.size} nodes (visited ${it.totalVisited}) pkg=${it.packageName}")
+                    UiTreeFormatter.formatCompact(it)
                 }
 
                 var turnStart = System.currentTimeMillis()
@@ -610,7 +621,8 @@ object AgentController {
                     mode = mode,
                     customInstructions = settings.customInstructions,
                     enablePromptInjectionDetection = settings.enablePromptInjectionDetection,
-                    store = settings.storeInteractions
+                    store = settings.storeInteractions,
+                    uiTreeText = initialTreeText
                 )
 
                 var totalTokens = interaction.totalTokens
@@ -654,8 +666,15 @@ object AgentController {
                     val results = mutableListOf<FunctionResultPayload>()
                     var userAborted = false
                     var shouldRecapture = false
+                    var lastFingerprint = ActionFingerprint("noop")
 
                     for (call in interaction.functionCalls) {
+                        lastFingerprint = ActionFingerprint(
+                            name = call.name,
+                            x = call.intArg("x"),
+                            y = call.intArg("y"),
+                            text = call.stringArg("text") ?: call.stringArg("app_name")
+                        )
                         val execution = handleFunctionCall(
                             service = service,
                             call = call,
@@ -720,8 +739,35 @@ object AgentController {
                         }
                     }
 
+                    val afterTree = if (settings.includeUiTree) service.extractUiTree() else null
+                    val afterShotHash = freshShot.hashCode()
+                    val verification = verifier.evaluate(
+                        action = lastFingerprint,
+                        beforeTreeSig = prevTree?.signature,
+                        afterTreeSig = afterTree?.signature,
+                        beforeShotHash = prevShotHash,
+                        afterShotHash = afterShotHash
+                    )
+                    prevTree = afterTree
+                    prevShotHash = afterShotHash
+
+                    if (!verification.screenChanged) {
+                        appendLog(
+                            stepIdx,
+                            LogKind.SAFETY,
+                            "Verifier: unchanged",
+                            "streak=${verification.unchangedStreak} repeat=${verification.repeatedActionCount}"
+                        )
+                    }
+
+                    val afterTreeText = afterTree?.let { UiTreeFormatter.formatCompact(it) }
                     val enrichedResults = results.mapIndexed { idx, payload ->
                         if (idx == results.lastIndex) {
+                            payload.resultJson.put("screen_changed", verification.screenChanged)
+                            verification.hint?.let { payload.resultJson.put("verification_hint", it) }
+                            if (!afterTreeText.isNullOrBlank()) {
+                                payload.resultJson.put("ui_tree", afterTreeText)
+                            }
                             payload.copy(screenshotBase64Jpeg = freshShot)
                         } else {
                             payload

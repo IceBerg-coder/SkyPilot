@@ -1052,12 +1052,27 @@ private fun SettingsTab(
                         valueRange = 720f..1920f
                     )
 
-                    Text("JPEG quality: ${settings.jpegQuality}%", style = MaterialTheme.typography.bodySmall)
+                    Text("JPEG quality (Live video): ${settings.jpegQuality}%", style = MaterialTheme.typography.bodySmall)
                     Slider(
                         value = settings.jpegQuality.toFloat(),
                         onValueChange = { repository.updateJpegQuality(it.roundToInt()) },
                         valueRange = 45f..95f
                     )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Hybrid UI Tree + Screenshot", style = MaterialTheme.typography.bodyMedium)
+                            Text("Sends clickable node bounds alongside PNG for sharper taps", style = MaterialTheme.typography.bodySmall, color = SkyColors.TextSecondary)
+                        }
+                        Switch(
+                            checked = settings.includeUiTree,
+                            onCheckedChange = { repository.updateIncludeUiTree(it) }
+                        )
+                    }
                 }
             }
         }

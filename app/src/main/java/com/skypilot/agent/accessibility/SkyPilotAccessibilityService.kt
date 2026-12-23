@@ -191,10 +191,34 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun extractUiTree(): com.skypilot.agent.util.UiTreeSnapshot {
+        val (w, h) = getScreenSize()
+        return runCatching {
+            AccessibilityNodeExtractor.extract(
+                root = rootInActiveWindow,
+                fallbackPackage = currentPackageName,
+                screenWidth = w,
+                screenHeight = h
+            )
+        }.getOrElse { ex ->
+            Log.w(TAG, "UI tree extract failed: ${ex.message}")
+            com.skypilot.agent.util.UiTreeSnapshot(currentPackageName, w, h, emptyList(), 0)
+        }
+    }
+
     suspend fun performTap(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
-        return dispatchGestureSuspend("tap($x,$y)", GestureDescription.Builder().addStroke(stroke).build())
+        val ok = dispatchGestureSuspend("tap($x,$y)", GestureDescription.Builder().addStroke(stroke).build())
+        if (ok) return true
+        // Fallback for OEM dialogs/screens where dispatchGesture is rejected
+        val nodeClicked = runCatching {
+            AccessibilityNodeExtractor.performNodeClickAt(rootInActiveWindow, x, y)
+        }.getOrDefault(false)
+        if (nodeClicked) {
+            Log.d(TAG, "ACC fallback ACTION_CLICK succeeded at ($x,$y)")
+        }
+        return nodeClicked
     }
 
     suspend fun performLongPress(x: Float, y: Float, durationMs: Long): Boolean {
