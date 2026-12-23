@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">SkyPilot</string>
+    <string name="accessibility_service_label">SkyPilot Screen Agent</string>
+    <string name="accessibility_service_description">Lets SkyPilot capture your screen when you start a task and perform taps, swipes, typing, and navigation using your own Gemini API key. Double-press Volume Down anytime to stop immediately.</string>
+    <string name="notification_channel_name">SkyPilot Agent</string>
+    <string name="notification_channel_desc">Shows status and quick Stop control while the SkyPilot floating assistant is active.</string>
+</resources>

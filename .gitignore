@@ -1,0 +1,26 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Gradle & build outputs
+.gradle/
+build/
+app/build/
+
+# Local environment / SDK paths
+local.properties
+
+# Android Studio / IntelliJ
+*.iml
+.idea/
+.DS_Store
+*.log
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Signing keys (never commit private release keystores)
+*.jks
+*.keystore
