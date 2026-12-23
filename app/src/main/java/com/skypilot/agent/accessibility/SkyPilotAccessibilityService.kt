@@ -98,9 +98,10 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         return bounds.width() to bounds.height()
     }
 
-    suspend fun captureScreenshotBase64Jpeg(
+    suspend fun captureScreenshotBase64(
         maxDimension: Int,
-        jpegQuality: Int
+        jpegQuality: Int,
+        asPng: Boolean = true
     ): Result<String> = suspendCancellableCoroutine { cont ->
         val startMs = System.currentTimeMillis()
         runCatching {
@@ -141,11 +142,16 @@ class SkyPilotAccessibilityService : AccessibilityService() {
                                 }
                                 try {
                                     val out = ByteArrayOutputStream()
-                                    scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(45, 95), out)
-                                    val jpegBytes = out.toByteArray()
-                                    val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                                    if (asPng) {
+                                        scaled.compress(Bitmap.CompressFormat.PNG, 100, out)
+                                    } else {
+                                        scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(45, 95), out)
+                                    }
+                                    val imgBytes = out.toByteArray()
+                                    val b64 = Base64.encodeToString(imgBytes, Base64.NO_WRAP)
                                     val elapsed = System.currentTimeMillis() - startMs
-                                    Log.d(TAG, "SHOT OK ${rawW}x${rawH}->${targetW}x${targetH} jpeg=${jpegBytes.size}B b64=${b64.length} (${elapsed}ms)")
+                                    val fmt = if (asPng) "png" else "jpeg"
+                                    Log.d(TAG, "SHOT OK $fmt ${rawW}x${rawH}->${targetW}x${targetH} bytes=${imgBytes.size} b64=${b64.length} (${elapsed}ms)")
                                     b64
                                 } finally {
                                     if (scaled !== rawBitmap) scaled.recycle()

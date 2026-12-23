@@ -442,7 +442,8 @@ object AgentController {
                     val shot = captureCleanScreenshot(
                         service,
                         maxDimension = minOf(settings.maxImageDimension, 1024),
-                        jpegQuality = minOf(settings.jpegQuality, 65)
+                        jpegQuality = minOf(settings.jpegQuality, 65),
+                        asPng = false
                     )
                     shot.fold(
                         onSuccess = { b64 ->
@@ -699,14 +700,28 @@ object AgentController {
                     _state.update {
                         it.copy(runState = AgentRunState.CAPTURING, statusText = "Capturing screen…")
                     }
-                    val freshShot = captureCleanScreenshot(
+                    var freshShot = captureCleanScreenshot(
                         service,
                         settings.maxImageDimension,
-                        settings.jpegQuality
+                        settings.jpegQuality,
+                        asPng = true
                     ).getOrNull()
+                    if (freshShot == null) {
+                        appendLog(stepIdx, LogKind.SYSTEM, "Screenshot retry", "Retrying PNG capture after 300ms")
+                        delay(300L)
+                        freshShot = captureCleanScreenshot(
+                            service,
+                            settings.maxImageDimension,
+                            settings.jpegQuality,
+                            asPng = true
+                        ).getOrElse { err ->
+                            setError("Could not capture follow-up PNG screenshot: ${err.message}")
+                            return@launch
+                        }
+                    }
 
                     val enrichedResults = results.mapIndexed { idx, payload ->
-                        if (idx == results.lastIndex && freshShot != null) {
+                        if (idx == results.lastIndex) {
                             payload.copy(screenshotBase64Jpeg = freshShot)
                         } else {
                             payload
@@ -1008,12 +1023,13 @@ object AgentController {
     private suspend fun captureCleanScreenshot(
         service: SkyPilotAccessibilityService,
         maxDimension: Int,
-        jpegQuality: Int
+        jpegQuality: Int,
+        asPng: Boolean = true
     ): Result<String> {
         setOverlaysVisibleForCapture?.invoke(false)
         delay(85L)
         return try {
-            service.captureScreenshotBase64Jpeg(maxDimension, jpegQuality)
+            service.captureScreenshotBase64(maxDimension, jpegQuality, asPng)
         } finally {
             setOverlaysVisibleForCapture?.invoke(true)
         }

@@ -4,13 +4,20 @@ import android.util.Log
 import com.skypilot.agent.data.AgentMode
 import com.skypilot.agent.util.LogSanitizer
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import java.io.IOException
 import java.util.concurrent.TimeUnit
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 class GeminiApiException(message: String, val httpCode: Int? = null) : IOException(message)
 
@@ -81,17 +88,15 @@ class GeminiApiClient(
 
         val startMs = System.currentTimeMillis()
         runCatching {
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                val elapsed = System.currentTimeMillis() - startMs
-                log("API GET /v1beta/models -> HTTP ${response.code} (${elapsed}ms)")
-                if (response.isSuccessful) {
-                    KeyCheckResult.Valid("API key verified — HTTP ${response.code} in ${elapsed}ms.")
-                } else {
-                    val err = GeminiProtocol.extractErrorMessage(body, response.code)
-                    log("API key check failed: $err")
-                    KeyCheckResult.Invalid(err)
-                }
+            val (code, body) = executeCancellable(request)
+            val elapsed = System.currentTimeMillis() - startMs
+            log("API GET /v1beta/models -> HTTP $code (${elapsed}ms)")
+            if (code in 200..299) {
+                KeyCheckResult.Valid("API key verified — HTTP $code in ${elapsed}ms.")
+            } else {
+                val err = GeminiProtocol.extractErrorMessage(body, code)
+                log("API key check failed: $err")
+                KeyCheckResult.Invalid(err)
             }
         }.getOrElse { ex ->
             val msg = "Network error: ${ex.javaClass.simpleName}: ${ex.message ?: "could not reach Gemini API"}"
@@ -100,7 +105,7 @@ class GeminiApiClient(
         }
     }
 
-    private fun postInteraction(
+    private suspend fun postInteraction(
         apiKey: String,
         modelId: String,
         label: String,
@@ -117,28 +122,59 @@ class GeminiApiClient(
             .header("Content-Type", "application/json")
             .build()
 
-        val startMs = System.currentTimeMillis()
-        log("API POST $label model=$modelId payload=${jsonBody.length} chars")
-        client.newCall(request).execute().use { response ->
-            val body = response.body?.string().orEmpty()
+        val maxAttempts = 2
+        for (attempt in 1..maxAttempts) {
+            val startMs = System.currentTimeMillis()
+            log("API POST $label model=$modelId attempt=$attempt payload=${jsonBody.length} chars")
+            val (code, body) = executeCancellable(request)
             val elapsed = System.currentTimeMillis() - startMs
-            if (!response.isSuccessful) {
-                val err = GeminiProtocol.extractErrorMessage(body, response.code)
-                log("API ERROR $label HTTP ${response.code} (${elapsed}ms): ${body.take(400)}")
-                throw GeminiApiException(message = err, httpCode = response.code)
+
+            if (code !in 200..299) {
+                val err = GeminiProtocol.extractErrorMessage(body, code)
+                log("API ERROR $label HTTP $code (${elapsed}ms): ${body.take(400)}")
+                if ((code == 503 || code == 429) && attempt < maxAttempts) {
+                    log("API retrying $label in 1500ms after transient HTTP $code")
+                    delay(1500L)
+                    continue
+                }
+                val hint = if (code == 503) " (Try switching model in Settings to gemini-3.5-flash-lite or gemini-4-neon.)" else ""
+                throw GeminiApiException(message = "$err$hint", httpCode = code)
             }
+
             val parsed = runCatching { GeminiProtocol.parseInteractionResponse(body) }.getOrElse { ex ->
                 log("API PARSE ERROR (${elapsed}ms): ${ex.message} | raw=${body.take(400)}")
                 throw GeminiApiException("Failed to parse Gemini response: ${ex.message}")
             }
             log(
-                "API OK $label HTTP ${response.code} (${elapsed}ms) id=${parsed.id.take(16)} " +
+                "API OK $label HTTP $code (${elapsed}ms) id=${parsed.id.take(16)} " +
                     "status=${parsed.status} calls=${parsed.functionCalls.size} tokens=${parsed.totalTokens} " +
                     "text=\"${parsed.outputText.take(100)}\""
             )
             return parsed
         }
+        throw GeminiApiException("Request failed after retries.")
     }
+
+    private suspend fun executeCancellable(request: Request): Pair<Int, String> =
+        suspendCancellableCoroutine { cont ->
+            val call = client.newCall(request)
+            cont.invokeOnCancellation {
+                log("API call cancelled")
+                call.cancel()
+            }
+            call.enqueue(object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    if (cont.isActive) cont.resumeWithException(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    response.use { res ->
+                        val body = res.body?.string().orEmpty()
+                        if (cont.isActive) cont.resume(res.code to body)
+                    }
+                }
+            })
+        }
 
     private fun log(message: String) {
         val safe = LogSanitizer.sanitize(message)

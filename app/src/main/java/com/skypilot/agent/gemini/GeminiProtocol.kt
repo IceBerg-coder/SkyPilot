@@ -171,7 +171,7 @@ object GeminiProtocol {
             put(
                 JSONObject().apply {
                     put("type", "image")
-                    put("mime_type", "image/jpeg")
+                    put("mime_type", "image/png")
                     put("data", screenshotBase64Jpeg)
                 }
             )
@@ -208,7 +208,7 @@ object GeminiProtocol {
                     put(
                         JSONObject().apply {
                             put("type", "image")
-                            put("mime_type", "image/jpeg")
+                            put("mime_type", "image/png")
                             put("data", res.screenshotBase64Jpeg)
                         }
                     )

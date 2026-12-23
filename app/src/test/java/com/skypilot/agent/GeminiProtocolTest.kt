@@ -35,7 +35,7 @@ class GeminiProtocolTest {
         val input = req.getJSONArray("input")
         assertEquals(2, input.length())
         assertEquals("Open Settings", input.getJSONObject(0).getString("text"))
-        assertEquals("image/jpeg", input.getJSONObject(1).getString("mime_type"))
+        assertEquals("image/png", input.getJSONObject(1).getString("mime_type"))
     }
 
     @Test
@@ -129,6 +129,7 @@ class GeminiProtocolTest {
         val resultBlocks = step.getJSONArray("result")
         assertEquals(2, resultBlocks.length())
         assertEquals("image", resultBlocks.getJSONObject(1).getString("type"))
+        assertEquals("image/png", resultBlocks.getJSONObject(1).getString("mime_type"))
         assertEquals("NEWSHOT", resultBlocks.getJSONObject(1).getString("data"))
     }
 }
