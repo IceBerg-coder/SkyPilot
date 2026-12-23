@@ -1,6 +1,8 @@
 package com.skypilot.agent.gemini
 
+import android.util.Log
 import com.skypilot.agent.data.AgentMode
+import com.skypilot.agent.util.LogSanitizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -12,7 +14,9 @@ import java.util.concurrent.TimeUnit
 
 class GeminiApiException(message: String, val httpCode: Int? = null) : IOException(message)
 
-class GeminiApiClient {
+class GeminiApiClient(
+    private val onDebug: ((String) -> Unit)? = null
+) {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -39,7 +43,7 @@ class GeminiApiClient {
             enablePromptInjectionDetection = enablePromptInjectionDetection,
             store = store
         )
-        postInteraction(apiKey, payload.toString())
+        postInteraction(apiKey, modelId, "start(${mode.label})", payload.toString())
     }
 
     suspend fun continueInteraction(
@@ -61,7 +65,7 @@ class GeminiApiClient {
             enablePromptInjectionDetection = enablePromptInjectionDetection,
             store = store
         )
-        postInteraction(apiKey, payload.toString())
+        postInteraction(apiKey, modelId, "continue(${results.size})", payload.toString())
     }
 
     suspend fun verifyApiKey(apiKey: String): KeyCheckResult = withContext(Dispatchers.IO) {
@@ -75,21 +79,33 @@ class GeminiApiClient {
             .header("x-goog-api-key", cleanKey)
             .build()
 
+        val startMs = System.currentTimeMillis()
         runCatching {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
+                val elapsed = System.currentTimeMillis() - startMs
+                log("API GET /v1beta/models -> HTTP ${response.code} (${elapsed}ms)")
                 if (response.isSuccessful) {
-                    KeyCheckResult.Valid("API key verified — connected directly to Gemini API.")
+                    KeyCheckResult.Valid("API key verified — HTTP ${response.code} in ${elapsed}ms.")
                 } else {
-                    KeyCheckResult.Invalid(GeminiProtocol.extractErrorMessage(body, response.code))
+                    val err = GeminiProtocol.extractErrorMessage(body, response.code)
+                    log("API key check failed: $err")
+                    KeyCheckResult.Invalid(err)
                 }
             }
         }.getOrElse { ex ->
-            KeyCheckResult.Invalid("Network error: ${ex.message ?: "could not reach Gemini API"}")
+            val msg = "Network error: ${ex.javaClass.simpleName}: ${ex.message ?: "could not reach Gemini API"}"
+            log("API key check exception: $msg")
+            KeyCheckResult.Invalid(msg)
         }
     }
 
-    private fun postInteraction(apiKey: String, jsonBody: String): GeminiInteractionResponse {
+    private fun postInteraction(
+        apiKey: String,
+        modelId: String,
+        label: String,
+        jsonBody: String
+    ): GeminiInteractionResponse {
         val cleanKey = apiKey.trim()
         if (cleanKey.isEmpty()) {
             throw GeminiApiException("No Gemini API key configured. Add your key in Settings.")
@@ -101,16 +117,33 @@ class GeminiApiClient {
             .header("Content-Type", "application/json")
             .build()
 
+        val startMs = System.currentTimeMillis()
+        log("API POST $label model=$modelId payload=${jsonBody.length} chars")
         client.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
+            val elapsed = System.currentTimeMillis() - startMs
             if (!response.isSuccessful) {
-                throw GeminiApiException(
-                    message = GeminiProtocol.extractErrorMessage(body, response.code),
-                    httpCode = response.code
-                )
+                val err = GeminiProtocol.extractErrorMessage(body, response.code)
+                log("API ERROR $label HTTP ${response.code} (${elapsed}ms): ${body.take(400)}")
+                throw GeminiApiException(message = err, httpCode = response.code)
             }
-            return GeminiProtocol.parseInteractionResponse(body)
+            val parsed = runCatching { GeminiProtocol.parseInteractionResponse(body) }.getOrElse { ex ->
+                log("API PARSE ERROR (${elapsed}ms): ${ex.message} | raw=${body.take(400)}")
+                throw GeminiApiException("Failed to parse Gemini response: ${ex.message}")
+            }
+            log(
+                "API OK $label HTTP ${response.code} (${elapsed}ms) id=${parsed.id.take(16)} " +
+                    "status=${parsed.status} calls=${parsed.functionCalls.size} tokens=${parsed.totalTokens} " +
+                    "text=\"${parsed.outputText.take(100)}\""
+            )
+            return parsed
         }
+    }
+
+    private fun log(message: String) {
+        val safe = LogSanitizer.sanitize(message)
+        Log.d("SkyPilot", safe)
+        onDebug?.invoke(safe)
     }
 
     private companion object {

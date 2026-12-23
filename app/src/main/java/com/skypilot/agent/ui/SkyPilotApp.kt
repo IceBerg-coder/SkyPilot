@@ -19,12 +19,20 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FlightTakeoff
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.History
@@ -36,6 +44,7 @@ import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonUnchecked
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.TouchApp
@@ -171,12 +180,16 @@ fun SkyPilotApp(
                     onRequestMicPermission = onRequestMicPermission,
                     onRequestNotificationPermission = onRequestNotificationPermission,
                     onGoToSettings = { selectedTab = 2 },
+                    onGoToLogs = { selectedTab = 1 },
                     onStartOverlay = onStartOverlay,
                     onStopOverlay = onStopOverlay
                 )
 
                 1 -> ActivityTab(
                     snapshot = snapshot,
+                    overlayOk = overlayOk,
+                    micOk = micOk,
+                    notifOk = notifOk,
                     onClearLogs = { AgentController.clearLogs() }
                 )
 
@@ -202,6 +215,7 @@ private fun PilotTab(
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onGoToSettings: () -> Unit,
+    onGoToLogs: () -> Unit,
     onStartOverlay: () -> Unit,
     onStopOverlay: () -> Unit
 ) {
@@ -214,6 +228,7 @@ private fun PilotTab(
         AgentRunState.ACTING,
         AgentRunState.WAITING_CONFIRMATION
     )
+    val hasError = snapshot.runState == AgentRunState.ERROR || snapshot.liveState == LiveSessionState.ERROR
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -227,6 +242,40 @@ private fun PilotTab(
                 statusText = snapshot.statusText,
                 tokens = snapshot.totalTokens
             )
+        }
+
+        if (hasError) {
+            item {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFF3B1219),
+                    border = BorderStroke(1.dp, SkyColors.Red)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = Color(0xFFFCA5A5),
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = snapshot.statusText,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFEE2E2)
+                        )
+                        TextButton(onClick = onGoToLogs) {
+                            Text("Logs", color = Color(0xFFFCA5A5), fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
         }
 
         item {
@@ -629,9 +678,13 @@ private fun ReadinessRow(
 @Composable
 private fun ActivityTab(
     snapshot: AgentUiSnapshot,
+    overlayOk: Boolean,
+    micOk: Boolean,
+    notifOk: Boolean,
     onClearLogs: () -> Unit
 ) {
-    val formatter = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
+    val context = LocalContext.current
+    val formatter = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
 
     Column(
         modifier = Modifier
@@ -643,10 +696,10 @@ private fun ActivityTab(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text("Session Activity", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Debug & Activity", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
                 Text(
-                    "Total tokens: ${snapshot.totalTokens} • ${snapshot.logs.size} events",
+                    "Tokens: ${snapshot.totalTokens} • ${snapshot.logs.size} events • API keys redacted",
                     style = MaterialTheme.typography.bodySmall,
                     color = SkyColors.TextSecondary
                 )
@@ -658,12 +711,58 @@ private fun ActivityTab(
             }
         }
 
+        Spacer(Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FilledTonalButton(
+                onClick = {
+                    AgentController.runDiagnostics(context, overlayOk, micOk, notifOk)
+                },
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(Icons.Rounded.BugReport, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Run Diagnostics", maxLines = 1)
+            }
+            OutlinedButton(
+                onClick = {
+                    val report = AgentController.exportDebugReport(context, overlayOk, micOk, notifOk)
+                    val cb = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    cb.setPrimaryClip(ClipData.newPlainText("SkyPilot Debug Log", report))
+                    Toast.makeText(context, "Debug log copied", Toast.LENGTH_SHORT).show()
+                },
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy log", modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Copy")
+            }
+            OutlinedButton(
+                onClick = {
+                    val report = AgentController.exportDebugReport(context, overlayOk, micOk, notifOk)
+                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "SkyPilot Debug Report")
+                        putExtra(Intent.EXTRA_TEXT, report)
+                    }
+                    context.startActivity(Intent.createChooser(shareIntent, "Share SkyPilot debug log"))
+                },
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Icon(Icons.Rounded.Share, contentDescription = "Share log", modifier = Modifier.size(16.dp))
+            }
+        }
+
         Spacer(Modifier.height(12.dp))
 
         if (snapshot.logs.isEmpty()) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text(
-                    "No actions yet. Launch the floating HUD or run a task from the Pilot tab.",
+                    "No logs yet. Tap Run Diagnostics to test Accessibility, screenshot capture, and Gemini API.",
                     color = SkyColors.TextSecondary,
                     style = MaterialTheme.typography.bodyMedium
                 )

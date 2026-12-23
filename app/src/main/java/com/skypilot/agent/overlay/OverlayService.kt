@@ -84,13 +84,24 @@ class OverlayService : Service() {
         super.onCreate()
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         createNotificationChannel()
-        startForegroundCompat()
+        runCatching { startForegroundCompat() }.onFailure { ex ->
+            AgentController.recordDebug("HUD", "startForeground failed: ${ex.javaClass.simpleName}: ${ex.message}")
+            stopSelf()
+            return
+        }
 
-        setupVisualOverlays()
-        setupHudOverlay()
-        setupConfirmOverlay()
+        runCatching {
+            setupVisualOverlays()
+            setupHudOverlay()
+            setupConfirmOverlay()
+        }.onFailure { ex ->
+            AgentController.recordDebug("HUD", "addView failed: ${ex.javaClass.simpleName}: ${ex.message}")
+            stopSelf()
+            return
+        }
 
         AgentController.setOverlayRunning(true)
+        AgentController.recordDebug("HUD", "Floating overlay started")
         AgentController.setOverlaysVisibleForCapture = { visible ->
             val v = if (visible) View.VISIBLE else View.INVISIBLE
             hudRoot?.visibility = v

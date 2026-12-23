@@ -12,8 +12,10 @@ import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
 import android.util.Base64
+import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.skypilot.agent.overlay.AgentController
@@ -35,18 +37,23 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         instance = this
         _isConnected.value = true
+        val (w, h) = getScreenSize()
+        Log.d(TAG, "ACC onServiceConnected screen=${w}x${h}")
         AgentController.setAccessibilityConnected(true)
+        AgentController.recordDebug("ACC", "Service connected (${w}x${h})")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val pkg = event?.packageName?.toString()
-        if (!pkg.isNullOrBlank() && pkg != packageName) {
+        if (!pkg.isNullOrBlank() && pkg != packageName && pkg != currentPackageName) {
             currentPackageName = pkg
+            Log.d(TAG, "ACC active package=$pkg")
         }
     }
 
     override fun onInterrupt() {
-        // Nothing queued to clear
+        Log.w(TAG, "ACC onInterrupt")
+        AgentController.recordDebug("ACC", "Accessibility interrupted")
     }
 
     override fun onKeyEvent(event: KeyEvent?): Boolean {
@@ -71,99 +78,124 @@ class SkyPilotAccessibilityService : AccessibilityService() {
     override fun onUnbind(intent: Intent?): Boolean {
         instance = null
         _isConnected.value = false
+        Log.d(TAG, "ACC onUnbind")
         AgentController.setAccessibilityConnected(false)
+        AgentController.recordDebug("ACC", "Service unbound")
         return super.onUnbind(intent)
     }
 
     override fun onDestroy() {
         instance = null
         _isConnected.value = false
+        Log.d(TAG, "ACC onDestroy")
         AgentController.setAccessibilityConnected(false)
         super.onDestroy()
     }
 
     fun getScreenSize(): Pair<Int, Int> {
-        val metrics = resources.displayMetrics
-        return metrics.widthPixels to metrics.heightPixels
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val bounds = wm.maximumWindowMetrics.bounds
+        return bounds.width() to bounds.height()
     }
 
     suspend fun captureScreenshotBase64Jpeg(
         maxDimension: Int,
         jpegQuality: Int
     ): Result<String> = suspendCancellableCoroutine { cont ->
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    val result = runCatching {
-                        val buffer = screenshot.hardwareBuffer
-                        val rawBitmap = try {
-                            val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
-                                ?: throw IllegalStateException("Could not wrap screenshot hardware buffer")
-                            try {
-                                hw.copy(Bitmap.Config.ARGB_8888, false)
-                                    ?: throw IllegalStateException("Could not copy screenshot bitmap")
+        val startMs = System.currentTimeMillis()
+        runCatching {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        val result = runCatching {
+                            val buffer = screenshot.hardwareBuffer
+                            val rawW: Int
+                            val rawH: Int
+                            val rawBitmap = try {
+                                val hw = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace)
+                                    ?: throw IllegalStateException("Could not wrap screenshot hardware buffer")
+                                try {
+                                    hw.copy(Bitmap.Config.ARGB_8888, false)
+                                        ?: throw IllegalStateException("Could not copy screenshot bitmap")
+                                } finally {
+                                    hw.recycle()
+                                }
                             } finally {
-                                hw.recycle()
+                                buffer.close()
                             }
-                        } finally {
-                            buffer.close()
-                        }
 
-                        try {
-                            val (targetW, targetH) = CoordinateScaler.computeScaledSize(
-                                rawBitmap.width,
-                                rawBitmap.height,
-                                maxDimension
-                            )
-                            val scaled = if (targetW != rawBitmap.width || targetH != rawBitmap.height) {
-                                Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true)
-                            } else {
-                                rawBitmap
-                            }
                             try {
-                                val out = ByteArrayOutputStream()
-                                scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(45, 95), out)
-                                Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+                                rawW = rawBitmap.width
+                                rawH = rawBitmap.height
+                                val (targetW, targetH) = CoordinateScaler.computeScaledSize(
+                                    rawW,
+                                    rawH,
+                                    maxDimension
+                                )
+                                val scaled = if (targetW != rawW || targetH != rawH) {
+                                    Bitmap.createScaledBitmap(rawBitmap, targetW, targetH, true)
+                                } else {
+                                    rawBitmap
+                                }
+                                try {
+                                    val out = ByteArrayOutputStream()
+                                    scaled.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(45, 95), out)
+                                    val jpegBytes = out.toByteArray()
+                                    val b64 = Base64.encodeToString(jpegBytes, Base64.NO_WRAP)
+                                    val elapsed = System.currentTimeMillis() - startMs
+                                    Log.d(TAG, "SHOT OK ${rawW}x${rawH}->${targetW}x${targetH} jpeg=${jpegBytes.size}B b64=${b64.length} (${elapsed}ms)")
+                                    b64
+                                } finally {
+                                    if (scaled !== rawBitmap) scaled.recycle()
+                                }
                             } finally {
-                                if (scaled !== rawBitmap) scaled.recycle()
+                                rawBitmap.recycle()
                             }
-                        } finally {
-                            rawBitmap.recycle()
+                        }
+                        if (result.isFailure) {
+                            val ex = result.exceptionOrNull()
+                            Log.e(TAG, "SHOT decode error: ${ex?.javaClass?.simpleName}: ${ex?.message}", ex)
+                        }
+                        if (cont.isActive) cont.resume(result)
+                    }
+
+                    override fun onFailure(errorCode: Int) {
+                        val reason = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal screenshot error"
+                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "accessibility permission missing"
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "screenshot rate limited"
+                            ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "invalid display"
+                            ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "window cannot be captured (possibly FLAG_SECURE)"
+                            else -> "error code $errorCode"
+                        }
+                        val msg = "Screenshot failed (code $errorCode): $reason"
+                        Log.e(TAG, "SHOT $msg")
+                        if (cont.isActive) {
+                            cont.resume(Result.failure(IllegalStateException(msg)))
                         }
                     }
-                    if (cont.isActive) cont.resume(result)
                 }
-
-                override fun onFailure(errorCode: Int) {
-                    val reason = when (errorCode) {
-                        ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "internal screenshot error"
-                        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "accessibility permission missing"
-                        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "screenshot rate limited"
-                        ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "invalid display"
-                        ERROR_TAKE_SCREENSHOT_INVALID_WINDOW -> "window cannot be captured (possibly FLAG_SECURE)"
-                        else -> "error code $errorCode"
-                    }
-                    if (cont.isActive) {
-                        cont.resume(Result.failure(IllegalStateException("Screenshot failed: $reason")))
-                    }
-                }
-            }
-        )
+            )
+        }.onFailure { ex ->
+            val msg = "takeScreenshot threw ${ex.javaClass.simpleName}: ${ex.message}"
+            Log.e(TAG, "SHOT $msg", ex)
+            if (cont.isActive) cont.resume(Result.failure(IllegalStateException(msg, ex)))
+        }
     }
 
     suspend fun performTap(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, 60L)
-        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+        return dispatchGestureSuspend("tap($x,$y)", GestureDescription.Builder().addStroke(stroke).build())
     }
 
     suspend fun performLongPress(x: Float, y: Float, durationMs: Long): Boolean {
         val safeDuration = durationMs.coerceIn(450L, 4000L)
         val path = Path().apply { moveTo(x, y) }
         val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
-        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+        return dispatchGestureSuspend("longPress($x,$y,${safeDuration}ms)", GestureDescription.Builder().addStroke(stroke).build())
     }
 
     suspend fun performDrag(
@@ -178,7 +210,10 @@ class SkyPilotAccessibilityService : AccessibilityService() {
             lineTo(endX, endY)
         }
         val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(150L, 1200L))
-        return dispatchGestureSuspend(GestureDescription.Builder().addStroke(stroke).build())
+        return dispatchGestureSuspend(
+            "drag($startX,$startY->$endX,$endY)",
+            GestureDescription.Builder().addStroke(stroke).build()
+        )
     }
 
     fun typeText(text: String, pressEnter: Boolean): Pair<Boolean, String> {
@@ -314,27 +349,32 @@ class SkyPilotAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private suspend fun dispatchGestureSuspend(gesture: GestureDescription): Boolean =
+    private suspend fun dispatchGestureSuspend(label: String, gesture: GestureDescription): Boolean =
         suspendCancellableCoroutine { cont ->
             val dispatched = dispatchGesture(
                 gesture,
                 object : GestureResultCallback() {
                     override fun onCompleted(gestureDescription: GestureDescription?) {
+                        Log.d(TAG, "ACC gesture completed: $label")
                         if (cont.isActive) cont.resume(true)
                     }
 
                     override fun onCancelled(gestureDescription: GestureDescription?) {
+                        Log.w(TAG, "ACC gesture cancelled: $label")
                         if (cont.isActive) cont.resume(false)
                     }
                 },
                 null
             )
-            if (!dispatched && cont.isActive) {
-                cont.resume(false)
+            if (!dispatched) {
+                Log.e(TAG, "ACC dispatchGesture returned FALSE: $label")
+                if (cont.isActive) cont.resume(false)
             }
         }
 
     companion object {
+        private const val TAG = "SkyPilot"
+
         @Volatile
         var instance: SkyPilotAccessibilityService? = null
             private set

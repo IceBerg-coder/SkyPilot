@@ -1,6 +1,8 @@
 package com.skypilot.agent.live
 
 import android.util.Base64
+import android.util.Log
+import com.skypilot.agent.util.LogSanitizer
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -21,6 +23,7 @@ class GeminiLiveClient(
         fun onEvent(event: LiveServerEvent)
         fun onClosed(code: Int, reason: String)
         fun onFailure(error: String)
+        fun onDebug(message: String) {}
     }
 
     private val client = OkHttpClient.Builder()
@@ -42,19 +45,24 @@ class GeminiLiveClient(
         disconnect()
         closedByClient.set(false)
 
+        val url = GeminiLiveProtocol.buildWebSocketUrl(apiKey)
+        debug("LIVE connecting url=${LogSanitizer.sanitize(url)} model=$modelId voice=$voiceName proactiveVideo=$proactiveVideo")
+
         val request = Request.Builder()
-            .url(GeminiLiveProtocol.buildWebSocketUrl(apiKey))
+            .url(url)
             .build()
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                debug("LIVE onOpen HTTP ${response.code}; sending setup")
                 val setup = GeminiLiveProtocol.buildSetupMessage(
                     modelId = modelId,
                     voiceName = voiceName,
                     proactiveVideo = proactiveVideo,
                     customInstructions = customInstructions
                 )
-                webSocket.send(setup.toString())
+                val sent = webSocket.send(setup.toString())
+                debug("LIVE setup sent=$sent bytes=${setup.toString().length}")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
@@ -66,17 +74,21 @@ class GeminiLiveClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                debug("LIVE onClosing code=$code reason=$reason")
                 webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                debug("LIVE onClosed code=$code reason=$reason")
                 listener.onClosed(code, reason.ifBlank { "Connection closed" })
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 if (!closedByClient.get()) {
                     val codeInfo = response?.code?.let { " (HTTP $it)" }.orEmpty()
-                    listener.onFailure("${t.message ?: "WebSocket failure"}$codeInfo")
+                    val msg = "${t.javaClass.simpleName}: ${t.message ?: "WebSocket failure"}$codeInfo"
+                    debug("LIVE onFailure $msg")
+                    listener.onFailure(msg)
                 }
             }
         })
@@ -86,7 +98,16 @@ class GeminiLiveClient(
         val events = GeminiLiveProtocol.parseServerMessage(rawJson) { b64 ->
             Base64.decode(b64, Base64.DEFAULT)
         }
+        if (events.isEmpty()) {
+            debug("LIVE unhandled frame: ${rawJson.take(240)}")
+        }
         events.forEach { listener.onEvent(it) }
+    }
+
+    private fun debug(message: String) {
+        val safe = LogSanitizer.sanitize(message)
+        Log.d("SkyPilot", safe)
+        listener.onDebug(safe)
     }
 
     fun sendAudioChunk(base64Pcm16k: String): Boolean =
@@ -101,8 +122,10 @@ class GeminiLiveClient(
     fun sendText(text: String): Boolean =
         webSocket?.send(GeminiLiveProtocol.buildTextMessage(text).toString()) == true
 
-    fun sendToolResponse(callId: String, name: String, response: JSONObject): Boolean =
-        webSocket?.send(GeminiLiveProtocol.buildToolResponseMessage(callId, name, response).toString()) == true
+    fun sendToolResponse(callId: String, name: String, response: JSONObject): Boolean {
+        debug("LIVE toolResponse name=$name id=$callId body=${response.toString().take(200)}")
+        return webSocket?.send(GeminiLiveProtocol.buildToolResponseMessage(callId, name, response).toString()) == true
+    }
 
     fun disconnect() {
         closedByClient.set(true)

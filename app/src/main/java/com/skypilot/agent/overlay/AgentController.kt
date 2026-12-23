@@ -1,6 +1,8 @@
 package com.skypilot.agent.overlay
 
 import android.content.Context
+import android.os.Build
+import android.util.Log
 import com.skypilot.agent.accessibility.SkyPilotAccessibilityService
 import com.skypilot.agent.data.AgentMode
 import com.skypilot.agent.data.AgentRunState
@@ -15,11 +17,13 @@ import com.skypilot.agent.data.TouchIndicator
 import com.skypilot.agent.gemini.FunctionResultPayload
 import com.skypilot.agent.gemini.GeminiApiClient
 import com.skypilot.agent.gemini.GeminiFunctionCall
+import com.skypilot.agent.gemini.KeyCheckResult
 import com.skypilot.agent.live.GeminiLiveClient
 import com.skypilot.agent.live.LiveAudioEngine
 import com.skypilot.agent.live.LiveFunctionCall
 import com.skypilot.agent.live.LiveServerEvent
 import com.skypilot.agent.util.CoordinateScaler
+import com.skypilot.agent.util.LogSanitizer
 import com.skypilot.agent.util.SafetyGuard
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -39,8 +43,11 @@ import org.json.JSONObject
 
 object AgentController {
 
+    private const val TAG = "SkyPilot"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val apiClient = GeminiApiClient()
+    private val apiClient = GeminiApiClient(onDebug = { msg ->
+        appendLog(step = _state.value.currentStep, kind = LogKind.SYSTEM, title = "API", detail = msg)
+    })
     private val audioEngine = LiveAudioEngine(scope)
 
     private val _state = MutableStateFlow(AgentUiSnapshot())
@@ -53,10 +60,109 @@ object AgentController {
     private var liveScreenJob: Job? = null
     private var liveClient: GeminiLiveClient? = null
     private var liveContext: Context? = null
+    private var liveAudioChunksSent = 0
+    private var liveVideoFramesSent = 0
     private var pendingDecision: CompletableDeferred<Boolean>? = null
 
     /** Hook registered by OverlayService so screenshots don't capture the SkyPilot HUD. */
     var setOverlaysVisibleForCapture: ((Boolean) -> Unit)? = null
+
+    fun recordDebug(tag: String, message: String) {
+        val safe = LogSanitizer.sanitize(message)
+        Log.d(TAG, "[$tag] $safe")
+        appendLog(step = _state.value.currentStep, kind = LogKind.SYSTEM, title = tag, detail = safe)
+    }
+
+    fun runDiagnostics(
+        context: Context,
+        hasOverlay: Boolean,
+        hasMic: Boolean,
+        hasNotif: Boolean
+    ) {
+        val appCtx = context.applicationContext
+        val settings = SettingsRepository.getInstance(appCtx).settings.value
+        scope.launch {
+            appendLog(0, LogKind.SYSTEM, "DIAG start", "Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}) • ${Build.MANUFACTURER} ${Build.MODEL}")
+            appendLog(
+                0,
+                LogKind.SYSTEM,
+                "DIAG permissions",
+                "apiKey=${if (settings.hasApiKey) "set(len=${settings.apiKey.length})" else "MISSING"} " +
+                    "accessibility=${SkyPilotAccessibilityService.instance != null} " +
+                    "overlay=$hasOverlay mic=$hasMic notif=$hasNotif hudRunning=${_state.value.overlayRunning}"
+            )
+            appendLog(
+                0,
+                LogKind.SYSTEM,
+                "DIAG config",
+                "model=${settings.modelId} mode=${settings.defaultMode.label} maxSteps=${settings.maxSteps} " +
+                    "imgMax=${settings.maxImageDimension} jpegQ=${settings.jpegQuality} " +
+                    "blocked=${settings.blockedPackages}"
+            )
+
+            val service = SkyPilotAccessibilityService.instance
+            if (service == null) {
+                appendLog(0, LogKind.ERROR, "DIAG accessibility", "SkyPilotAccessibilityService.instance is NULL — service not connected.")
+            } else {
+                val (w, h) = service.getScreenSize()
+                val apps = runCatching { service.listLaunchableApps(limit = 200).size }.getOrElse { -1 }
+                appendLog(
+                    0,
+                    LogKind.SYSTEM,
+                    "DIAG accessibility OK",
+                    "screen=${w}x${h} pkg=${SkyPilotAccessibilityService.currentPackageName.ifBlank { "(none yet)" }} launchableApps=$apps"
+                )
+                val shotResult = captureCleanScreenshot(service, settings.maxImageDimension, settings.jpegQuality)
+                shotResult.fold(
+                    onSuccess = { b64 ->
+                        appendLog(0, LogKind.ACTION, "DIAG screenshot OK", "base64=${b64.length} chars")
+                    },
+                    onFailure = { ex ->
+                        appendLog(0, LogKind.ERROR, "DIAG screenshot FAIL", ex.message ?: ex.javaClass.simpleName)
+                    }
+                )
+            }
+
+            if (settings.hasApiKey) {
+                when (val check = apiClient.verifyApiKey(settings.apiKey)) {
+                    is KeyCheckResult.Valid -> appendLog(0, LogKind.ACTION, "DIAG API key OK", check.message)
+                    is KeyCheckResult.Invalid -> appendLog(0, LogKind.ERROR, "DIAG API key FAIL", check.error)
+                }
+            }
+            appendLog(0, LogKind.SYSTEM, "DIAG done", "Use Copy Log to share full trace.")
+        }
+    }
+
+    fun exportDebugReport(
+        context: Context,
+        hasOverlay: Boolean,
+        hasMic: Boolean,
+        hasNotif: Boolean
+    ): String {
+        val settings = SettingsRepository.getInstance(context).settings.value
+        val snap = _state.value
+        val sb = StringBuilder()
+        sb.appendLine("=== SkyPilot Debug Report ===")
+        sb.appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} (Android ${Build.VERSION.RELEASE}, SDK ${Build.VERSION.SDK_INT})")
+        sb.appendLine("API Key: ${if (settings.hasApiKey) "configured (len=${settings.apiKey.length})" else "MISSING"}")
+        sb.appendLine("Model: ${settings.modelId} | Mode: ${snap.mode.label} | RunState: ${snap.runState} | LiveState: ${snap.liveState}")
+        sb.appendLine("Accessibility: ${snap.accessibilityConnected} (instance=${SkyPilotAccessibilityService.instance != null})")
+        sb.appendLine("OverlayPerm: $hasOverlay | OverlayRunning: ${snap.overlayRunning} | Mic: $hasMic | Notif: $hasNotif")
+        sb.appendLine("ActivePkg: ${SkyPilotAccessibilityService.currentPackageName}")
+        sb.appendLine("BlockedPkgs: ${settings.blockedPackages}")
+        sb.appendLine("Status: ${snap.statusText}")
+        sb.appendLine("--- Logs (${snap.logs.size}) ---")
+        snap.logs.forEach { entry ->
+            val ts = LogSanitizer.formatTimestamp(entry.timestampMs)
+            val meta = listOfNotNull(
+                entry.latencyMs?.let { "${it}ms" },
+                entry.tokens?.let { "${it}tok" }
+            ).joinToString(",")
+            val metaStr = if (meta.isNotEmpty()) " [$meta]" else ""
+            sb.appendLine("[$ts][${entry.kind}][s${entry.stepIndex}] ${entry.title}$metaStr: ${entry.detail}")
+        }
+        return LogSanitizer.sanitize(sb.toString())
+    }
 
     fun setAccessibilityConnected(connected: Boolean) {
         _state.update { it.copy(accessibilityConnected = connected) }
@@ -180,6 +286,12 @@ object AgentController {
                     appendLog(0, LogKind.ERROR, "Live connection failed", error)
                 }
             }
+
+            override fun onDebug(message: String) {
+                scope.launch {
+                    appendLog(0, LogKind.LIVE, "Live debug", message)
+                }
+            }
         })
 
         liveClient = client
@@ -226,8 +338,16 @@ object AgentController {
     private fun handleLiveEvent(event: LiveServerEvent, appCtx: Context) {
         when (event) {
             is LiveServerEvent.SetupComplete -> {
+                liveAudioChunksSent = 0
+                liveVideoFramesSent = 0
                 val micOk = audioEngine.start { pcmB64 ->
-                    liveClient?.sendAudioChunk(pcmB64)
+                    val sent = liveClient?.sendAudioChunk(pcmB64) == true
+                    liveAudioChunksSent++
+                    if (liveAudioChunksSent == 1 || liveAudioChunksSent % 50 == 0) {
+                        scope.launch {
+                            appendLog(0, LogKind.LIVE, "Live audio", "chunksSent=$liveAudioChunksSent lastOk=$sent")
+                        }
+                    }
                 }
                 if (!micOk) {
                     stopLiveSession("Microphone permission or hardware unavailable")
@@ -310,7 +430,10 @@ object AgentController {
     private fun startLiveScreenStreaming(appCtx: Context) {
         liveScreenJob?.cancel()
         val settings = SettingsRepository.getInstance(appCtx).settings.value
-        if (!settings.liveShareScreen) return
+        if (!settings.liveShareScreen) {
+            appendLog(0, LogKind.LIVE, "Live screen share", "Disabled in Settings")
+            return
+        }
 
         liveScreenJob = scope.launch {
             while (isActive && _state.value.liveState == LiveSessionState.ACTIVE) {
@@ -321,9 +444,21 @@ object AgentController {
                         maxDimension = minOf(settings.maxImageDimension, 1024),
                         jpegQuality = minOf(settings.jpegQuality, 65)
                     )
-                    shot.getOrNull()?.let { b64 ->
-                        liveClient?.sendVideoFrame(b64)
-                    }
+                    shot.fold(
+                        onSuccess = { b64 ->
+                            val sent = liveClient?.sendVideoFrame(b64) == true
+                            liveVideoFramesSent++
+                            if (liveVideoFramesSent == 1 || liveVideoFramesSent % 5 == 0) {
+                                appendLog(0, LogKind.LIVE, "Live video", "framesSent=$liveVideoFramesSent b64=${b64.length} lastOk=$sent")
+                            }
+                        },
+                        onFailure = { ex ->
+                            appendLog(0, LogKind.ERROR, "Live screen shot fail", ex.message ?: "unknown")
+                        }
+                    )
+                } else if (service == null) {
+                    appendLog(0, LogKind.SYSTEM, "Live screen share", "AccessibilityService is NULL")
+                    break
                 }
                 delay((settings.liveScreenIntervalSec * 1000L).coerceIn(1000L, 5000L))
             }
@@ -913,15 +1048,23 @@ object AgentController {
         latencyMs: Long? = null,
         tokens: Int? = null
     ) {
+        val safeTitle = LogSanitizer.sanitize(title)
+        val safeDetail = LogSanitizer.sanitize(detail)
+        val line = "[${kind.name}][s$step] $safeTitle${if (safeDetail.isNotBlank()) ": $safeDetail" else ""}"
+        if (kind == LogKind.ERROR) {
+            Log.e(TAG, line)
+        } else {
+            Log.d(TAG, line)
+        }
         _state.update { current ->
             val updated = (current.logs + LogEntry(
                 stepIndex = step,
                 kind = kind,
-                title = title,
-                detail = detail,
+                title = safeTitle,
+                detail = safeDetail,
                 latencyMs = latencyMs,
                 tokens = tokens
-            )).takeLast(120)
+            )).takeLast(200)
             current.copy(logs = updated)
         }
     }
